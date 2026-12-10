@@ -82,7 +82,7 @@ export const APP_CRYPTO_PREFIX = [
 ];
 
 // BWC
-// LOCAL_BWS_URL points dev builds at a local BWS (yarn moonpay-mock app on).
+// LOCAL_BWS_URL points dev builds at a local BWS (yarn swap-mock app on).
 // Release builds always use bws.bitpay.com.
 export const BASE_BWS_URL =
   (__DEV__ && LOCAL_BWS_URL) || 'https://bws.bitpay.com/bws/api';

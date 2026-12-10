@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Controls a running mock. Examples:
+// Controls a running mock. Every command acts on one provider: --provider <id>
+// (or MOCK_PROVIDER), the first in providers/ when neither is given. Examples:
+//   node cli.js providers
 //   node cli.js presets
 //   node cli.js set amount-too-low                 (on its default endpoint, until reset)
 //   node cli.js set amount-too-low getAction --once
@@ -7,7 +9,7 @@
 //   node cli.js set http-500 getStatus --times 2
 //   node cli.js custom getQuote 418 '{"success":false}'
 //   node cli.js delay getQuote 5000
-//   node cli.js reset [endpoint] | reset --all     (--all also forgets swaps and the log)
+//   node cli.js reset [endpoint] | reset --all     (no --provider: every provider; --all also forgets swaps and the log)
 //   node cli.js state | log [n]
 //   node cli.js config prices.BTC 100000 | config to.999000346 rXXXX | config stepMs 10000
 //   node cli.js swap refunded [txId] | swap advance [txId] | swap restart [txId] | swap clear [txId]
@@ -45,7 +47,18 @@ const parseValue = v => {
   }
 };
 
+// The provider named, if one is
+const PROVIDER = () => (typeof opts.provider === 'string' ? opts.provider : process.env.MOCK_PROVIDER || undefined);
+
 async function call(route, body) {
+  const provider = PROVIDER();
+  if (provider) {
+    if (body === undefined) {
+      route += `${route.includes('?') ? '&' : '?'}provider=${encodeURIComponent(provider)}`;
+    } else {
+      body = {provider, ...body};
+    }
+  }
   const res = await fetch(`${BASE}/__mock/${route}`, {
     method: body === undefined ? 'GET' : 'POST',
     headers: {'content-type': 'application/json'},
@@ -70,6 +83,12 @@ function times() {
 
 async function main() {
   switch (cmd) {
+    case 'providers': {
+      for (const p of await call('providers')) {
+        console.log(`${p.id.padEnd(12)} ${p.title} (${p.upstream})  ${BASE}${p.api}`);
+      }
+      return;
+    }
     case 'presets': {
       const presets = await call('presets');
       for (const [name, p] of Object.entries(presets)) {
@@ -130,7 +149,7 @@ async function main() {
       for (const e of entries) {
         const tag = e.preset ? ` [${e.preset}]` : '';
         const id = e.txId ? ` ${e.txId}` : '';
-        console.log(`${e.at.slice(11, 19)} ${e.method} ${e.endpoint} -> ${e.status} ${e.ms}ms${tag}${id}`);
+        console.log(`${e.at.slice(11, 19)} ${e.provider} ${e.method} ${e.endpoint} -> ${e.status} ${e.ms}ms${tag}${id}`);
       }
       return;
     }
@@ -156,7 +175,7 @@ async function main() {
       return;
     }
     default:
-      console.log(require('node:fs').readFileSync(__filename, 'utf8').split('\n').slice(1, 14).join('\n').replace(/^\/\/ ?/gm, ''));
+      console.log(require('node:fs').readFileSync(__filename, 'utf8').split('\n').slice(1, 17).join('\n').replace(/^\/\/ ?/gm, ''));
   }
 }
 

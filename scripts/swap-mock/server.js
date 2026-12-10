@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-// A local stand-in for the swaps.xyz API (the service behind MoonPay swaps).
-// Point a local BWS at it (bws.config.js) and drive the app's swap flow without
-// moving real funds: every transaction it builds sends the funds back to the
-// sender. Control it at runtime with cli.js or http://127.0.0.1:4010/__mock.
+// A local stand-in for the APIs behind BWS's swap providers (providers/).
+// Every provider is served at once, under /<provider>/api/<endpoint>. Point a
+// local BWS at it (bws.config.js) and drive the app's swap flow without moving
+// real funds: every transaction it builds sends the funds back to the sender.
+// Control it at runtime with cli.js or http://127.0.0.1:4010/__mock.
 const http = require('node:http');
-const path = require('node:path');
-const {Handlers} = require('./handlers');
-const {PRESETS, ENDPOINTS} = require('./presets');
+const {PROVIDERS, provider: findProvider} = require('./providers');
 const {Explorer} = require('./explorer');
 
 const args = process.argv.slice(2);
@@ -30,17 +29,13 @@ const config = {
   limits: {},
 };
 
-const handlers = new Handlers({
-  fixturesDir: path.join(__dirname, 'fixtures'),
-  config,
-});
-
 // The bitcore explorer stand-in, for a BWS started with EXPLORER=mock
 const explorer = new Explorer(config);
 
-// endpoint -> {preset, params, custom: {status, body, raw}, delayMs, times}
-let overrides = {};
-let counters = {};
+// Per provider: its handlers, and endpoint -> {preset, params, custom: {status, body, raw}, delayMs, times}
+const mocks = Object.fromEntries(
+  PROVIDERS.map(p => [p.id, {provider: p, handlers: p.createHandlers(config), overrides: {}, counters: {}}]),
+);
 let log = [];
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -72,23 +67,24 @@ const readBody = req =>
   });
 
 // Picks the override for this call and uses one of its `times`
-const takeOverride = endpoint => {
-  const ov = overrides[endpoint];
+const takeOverride = (m, endpoint) => {
+  const ov = m.overrides[endpoint];
   if (!ov) {
     return undefined;
   }
   if (ov.times !== undefined) {
     ov.times--;
     if (ov.times <= 0) {
-      delete overrides[endpoint];
+      delete m.overrides[endpoint];
     }
   }
   return ov;
 };
 
-async function handleApi(endpoint, query, body, apiKey) {
-  const ov = takeOverride(endpoint);
-  const preset = ov?.preset ? PRESETS[ov.preset] : undefined;
+async function handleApi(m, endpoint, query, body, apiKey) {
+  const {provider, handlers} = m;
+  const ov = takeOverride(m, endpoint);
+  const preset = ov?.preset ? provider.presets[ov.preset] : undefined;
   const delayMs = ov?.delayMs ?? preset?.delayMs ?? 0;
   if (delayMs) {
     await sleep(delayMs);
@@ -103,7 +99,7 @@ async function handleApi(endpoint, query, body, apiKey) {
     apiKey,
     handlers,
     params: ov?.params || {},
-    counter: (counters[ov?.preset] = counters[ov?.preset] || {}),
+    counter: (m.counters[ov?.preset] = m.counters[ov?.preset] || {}),
   };
   if (preset?.respond) {
     const result = preset.respond(ctx);
@@ -111,10 +107,7 @@ async function handleApi(endpoint, query, body, apiKey) {
       return {result, ov};
     }
   }
-  let result =
-    endpoint === 'registerTxs'
-      ? handlers.registerTxs(query, body)
-      : handlers[endpoint](query, {plan: preset?.plan});
+  let result = provider.handle(handlers, endpoint, {query, body, plan: preset?.plan});
   if (preset?.mutate && result.body && (result.status ?? 200) < 300) {
     result = {...result, body: preset.mutate(result.body, ctx)};
   }
@@ -124,15 +117,29 @@ async function handleApi(endpoint, query, body, apiKey) {
 async function handleControl(req, res, url) {
   const body = (await readBody(req)) || {};
   const route = url.pathname.replace(/^\/__mock\/?/, '');
+  // Every route acts on one provider: ?provider=<id> or {"provider": "<id>"}, the first by default
+  const named = body.provider || url.searchParams.get('provider') || undefined;
+  let m;
+  try {
+    m = mocks[findProvider(named).id];
+  } catch (err) {
+    return send(res, {status: 400, body: {error: err.message}});
+  }
+  const {provider, handlers} = m;
+  const PRESETS = provider.presets;
 
   if (req.method === 'GET' && route === '') {
     res.writeHead(200, {'content-type': 'text/html'});
-    return res.end(controlPage());
+    return res.end(controlPage(provider));
+  }
+  if (route === 'providers') {
+    return send(res, {body: PROVIDERS.map(p => ({id: p.id, title: p.title, upstream: p.upstream, api: `/${p.id}/api`}))});
   }
   if (route === 'state') {
     return send(res, {
       body: {
-        overrides,
+        provider: provider.id,
+        overrides: m.overrides,
         config,
         swaps: [...handlers.swaps.values()].map(s => ({
           txId: s.txId,
@@ -146,8 +153,9 @@ async function handleControl(req, res, url) {
     });
   }
   if (route === 'log') {
+    // Only the named provider's calls when one is named
     const n = Number(url.searchParams.get('n') || 50);
-    return send(res, {body: log.slice(-n)});
+    return send(res, {body: log.filter(e => !named || e.provider === named).slice(-n)});
   }
   if (route === 'presets') {
     return send(res, {
@@ -162,8 +170,8 @@ async function handleControl(req, res, url) {
       return send(res, {status: 400, body: {error: `Unknown preset ${preset}`}});
     }
     endpoint = endpoint || PRESETS[preset]?.endpoints[0];
-    if (!ENDPOINTS.includes(endpoint)) {
-      return send(res, {status: 400, body: {error: `Unknown endpoint ${endpoint}`}});
+    if (!provider.endpoints.includes(endpoint)) {
+      return send(res, {status: 400, body: {error: `Unknown ${provider.id} endpoint ${endpoint}`}});
     }
     if (preset && !PRESETS[preset].endpoints.includes(endpoint)) {
       return send(res, {
@@ -175,29 +183,34 @@ async function handleControl(req, res, url) {
       status !== undefined || customBody !== undefined || raw !== undefined
         ? {status: status ?? 200, body: customBody, raw}
         : undefined;
-    overrides[endpoint] = {
+    m.overrides[endpoint] = {
       preset,
       params,
       custom,
       delayMs,
       times: times === undefined ? undefined : Number(times),
     };
-    delete counters[preset];
-    return send(res, {body: {ok: true, [endpoint]: overrides[endpoint]}});
+    delete m.counters[preset];
+    return send(res, {body: {ok: true, provider: provider.id, [endpoint]: m.overrides[endpoint]}});
   }
   if (route === 'reset' && req.method === 'POST') {
+    // The named provider, or every one when none is named. all: also forget swaps, sends and the log
     if (body.endpoint) {
-      delete overrides[body.endpoint];
+      delete m.overrides[body.endpoint];
     } else {
-      overrides = {};
-      counters = {};
+      for (const each of named ? [m] : Object.values(mocks)) {
+        each.overrides = {};
+        each.counters = {};
+        if (body.all) {
+          each.handlers.reset();
+        }
+      }
       if (body.all) {
-        handlers.reset();
         explorer.reset();
-        log = [];
+        log = named ? log.filter(e => e.provider !== named) : [];
       }
     }
-    return send(res, {body: {ok: true, overrides}});
+    return send(res, {body: {ok: true, provider: provider.id, overrides: m.overrides}});
   }
   if (route === 'config' && req.method === 'POST') {
     // {"key": "prices.BTC", "value": 100000} or {"key": "to.999000346", "value": "r..."}
@@ -257,19 +270,21 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/moralis/')) {
       return explorer.handleMoralis(req, res, url, send);
     }
-    const match = url.pathname.match(/^\/api\/([A-Za-z]+)$/);
-    const endpoint = match?.[1];
-    if (!endpoint || !ENDPOINTS.includes(endpoint)) {
-      return send(res, {status: 404, body: envelope404(url.pathname)});
+    const [, id, endpoint] = url.pathname.match(/^\/([a-z0-9-]+)\/api\/([A-Za-z]+)$/) || [];
+    const m = mocks[id];
+    if (!m || !m.provider.endpoints.includes(endpoint)) {
+      const notFound = m?.provider.notFound || (p => ({error: `No mock route ${p}`}));
+      return send(res, {status: 404, body: notFound(url.pathname)});
     }
     const query = Object.fromEntries(url.searchParams);
     const body = await readBody(req);
     const started = Date.now();
-    const {result, ov} = await handleApi(endpoint, query, body, req.headers['x-api-key']);
+    const {result, ov} = await handleApi(m, endpoint, query, body, req.headers['x-api-key']);
     send(res, result);
 
     const entry = {
       at: new Date(started).toISOString(),
+      provider: id,
       method: req.method,
       endpoint,
       query,
@@ -286,11 +301,10 @@ const server = http.createServer(async (req, res) => {
     const extra = [
       entry.preset && `preset=${entry.preset}`,
       entry.txId && `txId=${entry.txId}`,
-      query.bridgeIds && `bridgeIds=${query.bridgeIds}`,
-      query.appFees && 'appFees',
+      ...(m.provider.logExtras?.(query) || []),
     ].filter(Boolean);
     console.log(
-      `${entry.at.slice(11, 19)} ${req.method} ${endpoint} -> ${entry.status} ${entry.ms}ms ${extra.join(' ')}`,
+      `${entry.at.slice(11, 19)} ${id} ${req.method} ${endpoint} -> ${entry.status} ${entry.ms}ms ${extra.join(' ')}`,
     );
   } catch (err) {
     console.error(err);
@@ -298,13 +312,8 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const envelope404 = p => ({
-  success: false,
-  error: {code: 'NOT_FOUND', message: `No mock route ${p}`, statusCode: 404},
-});
-
-function controlPage() {
-  const rows = Object.entries(PRESETS)
+function controlPage(provider) {
+  const rows = Object.entries(provider.presets)
     .map(
       ([name, p]) =>
         `<tr><td><code>${name}</code></td><td>${p.desc}</td><td>${p.endpoints
@@ -312,29 +321,37 @@ function controlPage() {
           .join(' ')}</td></tr>`,
     )
     .join('');
-  return `<!doctype html><html><head><meta charset="utf-8"><title>swaps.xyz mock</title>
+  const tabs = PROVIDERS.map(p =>
+    p === provider ? `<b>${p.title}</b>` : `<a href="/__mock?provider=${p.id}">${p.title}</a>`,
+  ).join(' · ');
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${provider.title} mock</title>
 <style>body{font:14px system-ui,sans-serif;margin:24px;color:#111}table{border-collapse:collapse;width:100%}
 td{border-bottom:1px solid #e5e5e5;padding:6px 8px;vertical-align:top}code{font-size:13px}
 button{font:12px system-ui;border:1px solid #d4d4d4;background:#fff;border-radius:6px;padding:3px 8px;margin:2px;cursor:pointer}
 button:hover{background:#f5f5f5}pre{background:#fafafa;border:1px solid #e5e5e5;border-radius:6px;padding:12px;max-height:320px;overflow:auto}
 label{margin-right:12px}</style></head><body>
-<h2>swaps.xyz mock</h2>
+<h2>${provider.title} mock <small style="font-weight:normal;color:#666">(${provider.upstream})</small></h2>
+<p>${tabs}</p>
 <p><label><input type="checkbox" id="once"> one call only</label>
 <button onclick="reset()">Reset overrides</button> <button onclick="refresh()">Refresh state</button></p>
 <pre id="state"></pre>
 <table>${rows}</table>
 <script>
-async function post(p,b){const r=await fetch('/__mock/'+p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)});return r.json()}
+const provider=${JSON.stringify(provider.id)};
+async function post(p,b){const r=await fetch('/__mock/'+p,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({provider,...b})});return r.json()}
 async function set(endpoint,preset){await post('set',{endpoint,preset,times:document.getElementById('once').checked?1:undefined});refresh()}
 async function reset(){await post('reset',{});refresh()}
-async function refresh(){const s=await (await fetch('/__mock/state')).json();const l=await (await fetch('/__mock/log?n=15')).json();
+async function refresh(){const s=await (await fetch('/__mock/state?provider='+provider)).json();const l=await (await fetch('/__mock/log?n=15&provider='+provider)).json();
 document.getElementById('state').textContent=JSON.stringify({overrides:s.overrides,swaps:s.swaps.slice(-5)},null,2)+'\\n\\nlast calls:\\n'+l.map(e=>e.at.slice(11,19)+' '+e.endpoint+' -> '+e.status+(e.preset?' ['+e.preset+']':'')).join('\\n')}
 refresh();setInterval(refresh,3000)
 </script></body></html>`;
 }
 
 server.listen(PORT, HOST, () => {
-  console.log(`swaps.xyz mock on http://${HOST}:${PORT}/api  (control: http://${HOST}:${PORT}/__mock)`);
+  for (const p of PROVIDERS) {
+    console.log(`${p.title} (${p.upstream}) mock on http://${HOST}:${PORT}/${p.id}/api`);
+  }
+  console.log(`Control: http://${HOST}:${PORT}/__mock`);
   const to = Object.entries(config.to);
   console.log(
     to.length

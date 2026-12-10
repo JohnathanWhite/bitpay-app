@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// One entry point for the MoonPay swap mock. From the app root:
-//   yarn moonpay-mock setup     clone and build a BWS for it (once)
-//   yarn moonpay-mock up        start the mock and that BWS
-//   yarn moonpay-mock app on    point a dev build of the app at that BWS
-//   yarn moonpay-mock smoke     check every BWS route against every preset
-// `yarn moonpay-mock help` lists every command.
+// One entry point for the swap mock, which stands in for every provider in
+// providers/ (MoonPay is the first). From the app root:
+//   yarn swap-mock setup     clone and build a BWS for it (once)
+//   yarn swap-mock up        start the mock and that BWS
+//   yarn swap-mock app on    point a dev build of the app at that BWS
+//   yarn swap-mock smoke     check every provider's BWS routes against its presets
+// `yarn swap-mock help` lists every command.
 const fs = require('node:fs');
 const os = require('node:os');
 const net = require('node:net');
@@ -13,7 +14,17 @@ const {spawn, spawnSync} = require('node:child_process');
 
 const HERE = __dirname;
 const APP_ROOT = path.resolve(HERE, '../..');
-const HOME = process.env.MOONPAY_MOCK_HOME || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'moonpay-swap-mock');
+const providers = require('./providers');
+const {PROVIDERS} = providers;
+
+// Where the bitcore checkout, state and logs live. Before providers/ this was
+// moonpay-swap-mock: a checkout already built there is used rather than built again
+const CACHE = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
+const HOME =
+  process.env.SWAP_MOCK_HOME ||
+  process.env.MOONPAY_MOCK_HOME ||
+  [path.join(CACHE, 'swap-mock'), path.join(CACHE, 'moonpay-swap-mock')].find(d => fs.existsSync(d)) ||
+  path.join(CACHE, 'swap-mock');
 const MANAGED_BITCORE = path.join(HOME, 'bitcore');
 const STATE_FILE = path.join(HOME, 'state.json');
 const LOG_DIR = path.join(HOME, 'logs');
@@ -40,6 +51,15 @@ const fail = (msg, ...hints) => {
   hints.filter(Boolean).forEach(hint);
   throw new Stop(msg);
 };
+
+// The provider --provider names (the first when it names none)
+function findProvider(id) {
+  try {
+    return providers.provider(id);
+  } catch (err) {
+    return fail(err.message);
+  }
+}
 
 // --name value pairs; a name given twice becomes a list
 function parseArgs(argv) {
@@ -155,14 +175,14 @@ async function requireMongo() {
   fail(
     `No MongoDB on ${host}:${port}. BWS keeps its wallets there`,
     'macOS:  brew tap mongodb/brew && brew install mongodb-community && brew services start mongodb-community',
-    'Docker: docker run -d --name moonpay-mock-mongo -p 27017:27017 mongo:4.4',
+    'Docker: docker run -d --name swap-mock-mongo -p 27017:27017 mongo:4.4',
     'Elsewhere: set BWS_MONGO_URI=mongodb://host:port',
   );
 }
 
 function requireBws(dir) {
   if (!fs.existsSync(bwsEntry(dir))) {
-    fail(`No built BWS in ${dir}`, 'Run: yarn moonpay-mock setup');
+    fail(`No built BWS in ${dir}`, 'Run: yarn swap-mock setup');
   }
   const node = bitcoreNode(dir);
   if (!node.bin) {
@@ -338,8 +358,10 @@ async function setup({opts}) {
     good('built');
   }
 
-  if (!fs.existsSync(path.join(bwsDir(dir), 'ts_build/src/externalservices/moonpaySwap.js'))) {
-    warn('This BWS has no MoonPay swap service: use a bitcore with it (master has it)');
+  for (const p of PROVIDERS) {
+    if (p.bwsService && !fs.existsSync(path.join(bwsDir(dir), p.bwsService))) {
+      warn(`This BWS has no ${p.title} service (${p.bwsService}): use a bitcore that has it`);
+    }
   }
 
   step('MongoDB');
@@ -349,10 +371,10 @@ async function setup({opts}) {
     if (!(err instanceof Stop)) {
       throw err;
     }
-    hint('Start it before `yarn moonpay-mock up`');
+    hint('Start it before `yarn swap-mock up`');
   }
 
-  say(`\n${c.green('Ready.')} Next: ${c.bold('yarn moonpay-mock up')}`);
+  say(`\n${c.green('Ready.')} Next: ${c.bold('yarn swap-mock up')}`);
 }
 
 async function up({opts}) {
@@ -369,7 +391,7 @@ async function up({opts}) {
   const dir = bitcoreDir(opts);
 
   step('Starting the mock and BWS');
-  const stack = await startStack({dir, ports, explorer, db: opts.db || 'bws-moonpay-mock', stream: !opts.quiet, mockArgs, appFeeBps});
+  const stack = await startStack({dir, ports, explorer, db: opts.db || 'bws-swap-mock', stream: !opts.quiet, mockArgs, appFeeBps});
   writeState({up: {ports, explorer, pid: process.pid}});
 
   const explorerNote = {
@@ -378,14 +400,15 @@ async function up({opts}) {
     real: 'real: real balances, real broadcasts',
   }[explorer];
   say(`
-${c.green(c.bold('MoonPay swap mock is up'))}
+${c.green(c.bold('Swap mock is up'))}
   Control page   ${c.bold(`${stack.mockUrl}/__mock`)}
   BWS            ${c.bold(stack.bwsUrl)}
+${PROVIDERS.map(p => `  ${p.title.padEnd(14)} ${stack.mockUrl}/${p.id}/api  (stands in for ${p.upstream})`).join('\n')}
   Explorer       ${explorerNote}
   Logs           ${LOG_DIR}
 
-  Point the app at it:   ${c.bold('yarn moonpay-mock app on')}
-  Play a scenario:       ${c.bold('yarn moonpay-mock set amount-too-low')}   (list: yarn moonpay-mock presets)
+  Point the app at it:   ${c.bold('yarn swap-mock app on')}
+  Play a scenario:       ${c.bold('yarn swap-mock set amount-too-low')}   (list: yarn swap-mock presets; --provider <id> for others)
   Stop:                  Ctrl-C
 `);
 
@@ -525,7 +548,7 @@ async function app({positional, opts}) {
     } else {
       say('  2. No native rebuild needed: the allowlist already had it');
     }
-    say(`\nUndo with ${c.bold('yarn moonpay-mock app off')}. Release builds ignore LOCAL_BWS_URL.`);
+    say(`\nUndo with ${c.bold('yarn swap-mock app off')}. Release builds ignore LOCAL_BWS_URL.`);
     return;
   }
 
@@ -556,9 +579,9 @@ async function app({positional, opts}) {
   current ? good(`LOCAL_BWS_URL=${current}`) : warn('LOCAL_BWS_URL not set: dev builds use bws.bitpay.com');
   if (current) {
     const p = `${new URL(current).origin}/`;
-    allowlistsHave(p) ? good(`native allowlists allow ${p}`) : bad(`native allowlists don't allow ${p}: yarn moonpay-mock app on`);
+    allowlistsHave(p) ? good(`native allowlists allow ${p}`) : bad(`native allowlists don't allow ${p}: yarn swap-mock app on`);
     if (new URL(current).hostname === 'localhost') {
-      localhostCleartext() ? good('Android allows cleartext HTTP to localhost') : bad('Android blocks cleartext HTTP to localhost: yarn moonpay-mock app on');
+      localhostCleartext() ? good('Android allows cleartext HTTP to localhost') : bad('Android blocks cleartext HTTP to localhost: yarn swap-mock app on');
     }
   }
 }
@@ -584,8 +607,8 @@ async function doctor({opts}) {
   check(!!which('git'), 'git', 'git is missing');
 
   step('BWS');
-  check(fs.existsSync(path.join(dir, '.git')), `bitcore checkout: ${dir}`, `no bitcore checkout at ${dir}`, 'yarn moonpay-mock setup');
-  check(fs.existsSync(bwsEntry(dir)), 'BWS is built', 'BWS is not built', 'yarn moonpay-mock setup');
+  check(fs.existsSync(path.join(dir, '.git')), `bitcore checkout: ${dir}`, `no bitcore checkout at ${dir}`, 'yarn swap-mock setup');
+  check(fs.existsSync(bwsEntry(dir)), 'BWS is built', 'BWS is not built', 'yarn swap-mock setup');
   if (fs.existsSync(dir)) {
     // The Node BWS runs on comes from the checkout's .nvmrc, so it can only be checked once there is one
     const node = bitcoreNode(dir);
@@ -612,7 +635,10 @@ async function doctor({opts}) {
 
 async function smoke({positional, opts}) {
   const dir = bitcoreDir(opts);
-  const args = [...positional, ...(opts.slow ? ['--slow'] : [])];
+  if (typeof opts.provider === 'string') {
+    findProvider(opts.provider);
+  }
+  const args = [...positional, ...(opts.slow ? ['--slow'] : []), ...(typeof opts.provider === 'string' ? ['--provider', opts.provider] : [])];
   let stack = null;
   let ports = SMOKE_PORTS;
   if (opts.running) {
@@ -620,7 +646,7 @@ async function smoke({positional, opts}) {
     step(`Using the running stack (BWS ${ports.bws}, mock ${ports.mock})`);
   } else {
     step(`Starting a throwaway stack (BWS ${ports.bws}, mock ${ports.mock}, no explorer)`);
-    stack = await startStack({dir, ports, explorer: 'offline', db: 'bws-moonpay-mock-smoke', stream: false, appFeeBps: 100});
+    stack = await startStack({dir, ports, explorer: 'offline', db: 'bws-swap-mock-smoke', stream: false, appFeeBps: 100});
     good('up');
   }
   const r = spawnSync(process.execPath, [path.join(HERE, 'smoke.js'), ...args], {
@@ -641,11 +667,22 @@ async function smoke({positional, opts}) {
   }
 }
 
-// ----- the rest go to cli.js / record.js -----
+// ----- record: a provider's fixture recorder -----
+
+function record({opts}, argv) {
+  const p = findProvider(typeof opts.provider === 'string' ? opts.provider : undefined);
+  if (!p.record) {
+    fail(`${p.title} has no fixture recorder`);
+  }
+  step(`Recording ${p.title} fixtures from ${p.upstream}`);
+  forward(p.record, argv.filter((a, i) => a !== '--provider' && argv[i - 1] !== '--provider'));
+}
+
+// ----- the rest go to cli.js -----
 
 function forward(script, argv) {
   const port = readState().up?.ports?.mock;
-  const r = spawnSync(process.execPath, [path.join(HERE, script), ...argv], {
+  const r = spawnSync(process.execPath, [path.resolve(HERE, script), ...argv], {
     stdio: 'inherit',
     env: {...process.env, ...(port && !process.env.MOCK_URL ? {MOCK_PORT: String(port)} : {})},
   });
@@ -653,7 +690,7 @@ function forward(script, argv) {
 }
 
 const HELP = `
-${c.bold('yarn moonpay-mock <command>')}
+${c.bold('yarn swap-mock <command>')}
 
 ${c.bold('Get going')}
   setup [--bitcore <dir>] [--ref <branch>|--pr <n>] [--rebuild]
@@ -664,11 +701,12 @@ ${c.bold('Get going')}
      [--to <chainId>=<address>] [--mock-port 4010] [--bws-port 3232] [--quiet]
                      Start the mock and BWS together. Ctrl-C stops both
   app on|off|status  Point dev builds of the app at the local BWS, or back
-  smoke [filter] [--slow] [--running]
-                     Check every BWS route against every preset, on a
+  smoke [filter] [--slow] [--running] [--provider <id>]
+                     Check every provider's BWS routes against its presets, on a
                      throwaway stack (or the running one with --running)
 
-${c.bold('While it is up')} (sent to cli.js)
+${c.bold('While it is up')} (sent to cli.js; each acts on --provider <id>, default ${PROVIDERS[0].id})
+  providers                      every provider the mock serves
   presets                        every scenario
   set <preset> [endpoint] [--once|--times n] [--min x --max y]
   custom <endpoint> <status> [json]   delay <endpoint> <ms>
@@ -677,12 +715,15 @@ ${c.bold('While it is up')} (sent to cli.js)
   log [n] | state | reset [endpoint] | reset --all
 
 ${c.bold('Other')}
-  record             Refresh fixtures/ from swaps.xyz (needs SWAPS_XYZ_API_KEY)
+  record [--provider <id>]
+                     Refresh a provider's fixtures from its live API
+                     (moonpay: swaps.xyz, needs SWAPS_XYZ_API_KEY)
 
-Docs: scripts/moonpay-swap-mock/README.md
+Providers: ${PROVIDERS.map(p => `${p.id} (${p.title})`).join(', ')}
+Docs: scripts/swap-mock/README.md
 `;
 
-const CLI_COMMANDS = ['presets', 'set', 'custom', 'delay', 'reset', 'state', 'log', 'config', 'swap'];
+const CLI_COMMANDS = ['providers', 'presets', 'set', 'custom', 'delay', 'reset', 'state', 'log', 'config', 'swap'];
 
 async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
@@ -700,7 +741,7 @@ async function main() {
     case 'smoke':
       return smoke(parsed);
     case 'record':
-      return forward('record.js', rest);
+      return record(parsed, rest);
     case undefined:
     case 'help':
     case '--help':

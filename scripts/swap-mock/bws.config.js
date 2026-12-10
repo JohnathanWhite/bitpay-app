@@ -1,5 +1,6 @@
-// BWS config for a local BWS that sends MoonPay swaps to the mock instead of swaps.xyz.
-// `yarn moonpay-mock up` starts BWS with it. By hand, from packages/bitcore-wallet-service:
+// BWS config for a local BWS that sends every swap provider in providers/ to the
+// mock instead of the real service. `yarn swap-mock up` starts BWS with it.
+// By hand, from packages/bitcore-wallet-service:
 //   BWS_CONFIG_PATH=<this file> BITCORE_CONFIG_PATH= node ts_build/src/bws.js
 // (an empty BITCORE_CONFIG_PATH stops a bitcore.config.json taking precedence).
 // It is merged over the BWS defaults, so only what differs is here.
@@ -46,36 +47,37 @@ if (process.env.EXPLORER === 'mock') {
     request.__moralisToMock = true;
   }
 }
+const {PROVIDERS} = require('./providers');
+
 const moralis =
   process.env.EXPLORER === 'mock'
     ? // The whitelist's first entry stands in for the app's missing Origin header
       {moralis: {apiKey: 'mock-moralis-key', whitelist: ['http://localhost']}}
     : {};
 
-module.exports = {
-  ...explorers,
-  ...moralis,
-  port: Number(process.env.BWS_PORT || 3232),
-  storageOpts: {
-    mongoDb: {
-      uri: process.env.BWS_MONGO_URI || 'mongodb://127.0.0.1:27017',
-      dbname: process.env.BWS_DB || 'bws-moonpay-mock',
+// Merges plain objects key by key, so two providers can each add to services.swapCrypto
+const isObject = v => v && typeof v === 'object' && !Array.isArray(v);
+const merge = (a, b) =>
+  Object.fromEntries(
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].map(k => [
+      k,
+      isObject(a[k]) && isObject(b[k]) ? merge(a[k], b[k]) : k in b ? b[k] : a[k],
+    ]),
+  );
+
+const appFeeBps = Number(process.env.MOCK_APP_FEE_BPS || 100);
+
+module.exports = PROVIDERS.reduce(
+  (config, p) => merge(config, p.bws({api: `${MOCK}/${p.id}/api`, appFeeBps})),
+  {
+    ...explorers,
+    ...moralis,
+    port: Number(process.env.BWS_PORT || 3232),
+    storageOpts: {
+      mongoDb: {
+        uri: process.env.BWS_MONGO_URI || 'mongodb://127.0.0.1:27017',
+        dbname: process.env.BWS_DB || 'bws-swap-mock',
+      },
     },
   },
-  services: {
-    swapCrypto: {
-      moonpay: {disabled: false, removed: false},
-    },
-  },
-  // The app sends env production on a production build and sandbox otherwise: both go to the mock
-  moonpaySwap: {
-    sandbox: {api: `${MOCK}/api`, apiKey: 'mock-sandbox-key'},
-    production: {api: `${MOCK}/api`, apiKey: 'mock-production-key'},
-    sandboxWeb: {api: `${MOCK}/api`, apiKey: 'mock-sandbox-web-key'},
-    productionWeb: {api: `${MOCK}/api`, apiKey: 'mock-production-web-key'},
-    appFee: {
-      bps: Number(process.env.MOCK_APP_FEE_BPS || 100),
-      receiverAddress: '0x000000000000000000000000000000000000fEe1',
-    },
-  },
-};
+);
