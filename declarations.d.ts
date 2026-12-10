@@ -31,6 +31,8 @@ declare module '@env' {
   export const REGTEST_BASE_BITPAY_URL: string;
   export const STATIC_CONTENT_CARDS_ENABLED: string;
   export const IS_MAESTRO: string;
+  /** Dev builds only: a local BWS, e.g. http://10.0.2.2:3232/bws/api. */
+  export const LOCAL_BWS_URL: string;
   /** Set to 'true' only by scripts/android-perf.sh — gates src/perf. */
   export const IS_PERF: string;
 }

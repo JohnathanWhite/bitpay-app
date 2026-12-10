@@ -1,4 +1,5 @@
 import {
+  LOCAL_BWS_URL,
   REGTEST_BASE_BITPAY_URL,
   STATIC_CONTENT_CARDS_ENABLED as STATIC_CONTENT_CARDS_ENABLED_ENV,
 } from '@env';
@@ -81,7 +82,10 @@ export const APP_CRYPTO_PREFIX = [
 ];
 
 // BWC
-export const BASE_BWS_URL = 'https://bws.bitpay.com/bws/api';
+// LOCAL_BWS_URL points dev builds at a local BWS (yarn moonpay-mock app on).
+// Release builds always use bws.bitpay.com.
+export const BASE_BWS_URL =
+  (__DEV__ && LOCAL_BWS_URL) || 'https://bws.bitpay.com/bws/api';
 export const BWC_TIMEOUT = 100000;
 
 // Storybook
